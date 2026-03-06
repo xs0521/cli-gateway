@@ -185,6 +185,26 @@ export function createTelegramSink(
   };
 }
 
+async function withTelegramRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 3,
+): Promise<T> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error: any) {
+      if (error?.error_code === 429 && attempt < maxRetries) {
+        const retryAfterMs = ((error?.parameters?.retry_after as number) ?? 10) * 1000;
+        await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
+        continue;
+      }
+      throw error;
+    }
+  }
+  /* c8 ignore next */
+  throw new Error('unreachable');
+}
+
 async function upsertToolUiMessage(params: {
   bot: Bot;
   chatId: number;
@@ -198,24 +218,30 @@ async function upsertToolUiMessage(params: {
   const existingId = params.toolUiMessageById.get(key);
 
   if (!existingId) {
-    const msg = await params.bot.api.sendMessage(params.chatId, text, {
-      message_thread_id: params.threadId ?? undefined,
-      parse_mode: 'HTML',
-    });
+    const msg = await withTelegramRetry(() =>
+      params.bot.api.sendMessage(params.chatId, text, {
+        message_thread_id: params.threadId ?? undefined,
+        parse_mode: 'HTML',
+      }),
+    );
     params.toolUiMessageById.set(key, msg.message_id);
     return;
   }
 
   try {
-    await params.bot.api.editMessageText(params.chatId, existingId, text, {
-      ...(params.threadId ? ({ message_thread_id: params.threadId } as any) : {}),
-      parse_mode: 'HTML',
-    });
+    await withTelegramRetry(() =>
+      params.bot.api.editMessageText(params.chatId, existingId, text, {
+        ...(params.threadId ? ({ message_thread_id: params.threadId } as any) : {}),
+        parse_mode: 'HTML',
+      }),
+    );
   } catch {
-    const msg = await params.bot.api.sendMessage(params.chatId, text, {
-      message_thread_id: params.threadId ?? undefined,
-      parse_mode: 'HTML',
-    });
+    const msg = await withTelegramRetry(() =>
+      params.bot.api.sendMessage(params.chatId, text, {
+        message_thread_id: params.threadId ?? undefined,
+        parse_mode: 'HTML',
+      }),
+    );
     params.toolUiMessageById.set(key, msg.message_id);
   }
 }
