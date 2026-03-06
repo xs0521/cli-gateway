@@ -6,6 +6,41 @@ import { createBufferedSink } from './bufferedSink.js';
 
 type ToolUiEvent = Extract<UiEvent, { kind: 'tool' }>;
 
+const TELEGRAM_TYPING_INTERVAL_MS = 4000;
+const TELEGRAM_BREAK_TEXT_STREAM_MIN_INTERVAL_MS = 1200;
+
+function createTypingIndicator(
+  bot: Bot,
+  chatId: number,
+  threadId: number | null,
+): { startTypingIndicator: () => void; stopTypingIndicator: () => void } {
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const sendTyping = () => {
+    void bot.api
+      .sendChatAction(chatId, 'typing', {
+        message_thread_id: threadId ?? undefined,
+      })
+      .catch(() => {
+        // ignore rate/network errors
+      });
+  };
+
+  return {
+    startTypingIndicator() {
+      if (timer) return;
+      sendTyping();
+      timer = setInterval(sendTyping, TELEGRAM_TYPING_INTERVAL_MS);
+    },
+    stopTypingIndicator() {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
 export function createTelegramSink(
   bot: Bot,
   _token: string,
@@ -19,31 +54,38 @@ export function createTelegramSink(
   const isPrivateChat = chatId > 0;
   const toolUiMessageById = new Map<string, number>();
   let toolUiFallbackSeq = 0;
+  let lastBreakTextStreamAt = 0;
 
   if (!isPrivateChat) {
     const buffered = createBufferedSink({
       maxLen: 3800,
       flushIntervalMs: 700,
       send: async (text) => {
-        const msg = await bot.api.sendMessage(chatId, text, {
-          message_thread_id: threadId ?? undefined,
-        });
+        const msg = await sendTelegramMessage(bot, chatId, threadId, text);
         return { id: String(msg.message_id) };
       },
       edit: async (id, text) => {
-        // grammY typings currently don't expose message_thread_id for editMessageText.
-        await bot.api.editMessageText(chatId, Number(id), text, {
-          ...(threadId ? ({ message_thread_id: threadId } as any) : {}),
-        });
+        await editTelegramMessage(bot, chatId, threadId, Number(id), text);
       },
     });
+
+    const typing = createTypingIndicator(bot, chatId, threadId);
 
     return {
       sendAgentText: buffered.sendText,
       sendText: buffered.sendText,
-      breakTextStream: buffered.breakMessage,
+      breakTextStream: async () => {
+        const now = Date.now();
+        if (now - lastBreakTextStreamAt < TELEGRAM_BREAK_TEXT_STREAM_MIN_INTERVAL_MS) {
+          return;
+        }
+        lastBreakTextStreamAt = now;
+        await buffered.breakMessage();
+      },
       flush: buffered.flush,
       getDeliveryState: buffered.getState,
+      startTypingIndicator: typing.startTypingIndicator,
+      stopTypingIndicator: typing.stopTypingIndicator,
       requestPermission: async (req) => {
         const allowData = `acpperm:${req.sessionKey}:${req.requestId}:allow`;
         const denyData = `acpperm:${req.sessionKey}:${req.requestId}:deny`;
@@ -57,8 +99,7 @@ export function createTelegramSink(
           req.uiMode === 'summary' ? '[permission]' : 'Permission required:';
         const text = `${prefix} ${req.toolTitle}${toolKind}. Only user ${userId} can approve.`;
 
-        await bot.api.sendMessage(chatId, escapeHtml(text), {
-          message_thread_id: threadId ?? undefined,
+        await sendTelegramMessage(bot, chatId, threadId, escapeHtml(text), {
           reply_markup: keyboard,
           parse_mode: 'HTML',
         });
@@ -81,19 +122,19 @@ export function createTelegramSink(
 
         if (event.detail && event.mode === 'verbose') {
           const code = escapeHtml(truncate(event.detail, 3200));
-          await bot.api.sendMessage(
+          await sendTelegramMessage(
+            bot,
             chatId,
+            threadId,
             `${header}\n\n<pre><code>${code}</code></pre>`,
             {
-              message_thread_id: threadId ?? undefined,
               parse_mode: 'HTML',
             },
           );
           return;
         }
 
-        await bot.api.sendMessage(chatId, header, {
-          message_thread_id: threadId ?? undefined,
+        await sendTelegramMessage(bot, chatId, threadId, header, {
           parse_mode: 'HTML',
         });
       },
@@ -105,25 +146,31 @@ export function createTelegramSink(
     maxLen: 3800,
     flushIntervalMs: opts?.flushIntervalMs ?? 650,
     send: async (text) => {
-      const msg = await bot.api.sendMessage(chatId, text, {
-        message_thread_id: threadId ?? undefined,
-      });
+      const msg = await sendTelegramMessage(bot, chatId, threadId, text);
       return { id: String(msg.message_id) };
     },
     edit: async (id, text) => {
-      await bot.api.editMessageText(chatId, Number(id), text, {
-        ...(threadId ? ({ message_thread_id: threadId } as any) : {}),
-      });
+      await editTelegramMessage(bot, chatId, threadId, Number(id), text);
     },
   });
+
+  const typing = createTypingIndicator(bot, chatId, threadId);
+
   return {
     sendAgentText: agentBuffered.sendText,
-    breakTextStream: agentBuffered.breakMessage,
+    breakTextStream: async () => {
+      const now = Date.now();
+      if (now - lastBreakTextStreamAt < TELEGRAM_BREAK_TEXT_STREAM_MIN_INTERVAL_MS) {
+        return;
+      }
+      lastBreakTextStreamAt = now;
+      await agentBuffered.breakMessage();
+    },
+    startTypingIndicator: typing.startTypingIndicator,
+    stopTypingIndicator: typing.stopTypingIndicator,
     sendText: async (delta: string) => {
       if (!delta.trim()) return;
-      await bot.api.sendMessage(chatId, truncate(delta, 4096), {
-        message_thread_id: threadId ?? undefined,
-      });
+      await sendTelegramMessage(bot, chatId, threadId, truncate(delta, 4096));
     },
     flush: async () => {
       await agentBuffered.flush();
@@ -142,8 +189,7 @@ export function createTelegramSink(
         req.uiMode === 'summary' ? '[permission]' : 'Permission required:';
       const msgText = `${prefix} ${req.toolTitle}${toolKind}. Only user ${userId} can approve.`;
 
-      await bot.api.sendMessage(chatId, escapeHtml(msgText), {
-        message_thread_id: threadId ?? undefined,
+      await sendTelegramMessage(bot, chatId, threadId, escapeHtml(msgText), {
         reply_markup: keyboard,
         parse_mode: 'HTML',
       });
@@ -166,19 +212,19 @@ export function createTelegramSink(
 
       if (event.detail && event.mode === 'verbose') {
         const code = escapeHtml(truncate(event.detail, 3200));
-        await bot.api.sendMessage(
+        await sendTelegramMessage(
+          bot,
           chatId,
+          threadId,
           `${header}\n\n<pre><code>${code}</code></pre>`,
           {
-            message_thread_id: threadId ?? undefined,
             parse_mode: 'HTML',
           },
         );
         return;
       }
 
-      await bot.api.sendMessage(chatId, header, {
-        message_thread_id: threadId ?? undefined,
+      await sendTelegramMessage(bot, chatId, threadId, header, {
         parse_mode: 'HTML',
       });
     },
@@ -187,7 +233,7 @@ export function createTelegramSink(
 
 async function withTelegramRetry<T>(
   fn: () => Promise<T>,
-  maxRetries = 3,
+  maxRetries = 6,
 ): Promise<T> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -205,6 +251,37 @@ async function withTelegramRetry<T>(
   throw new Error('unreachable');
 }
 
+async function sendTelegramMessage(
+  bot: Bot,
+  chatId: number,
+  threadId: number | null,
+  text: string,
+  extra?: Record<string, unknown>,
+): Promise<{ message_id: number }> {
+  return withTelegramRetry(() =>
+    bot.api.sendMessage(chatId, text, {
+      message_thread_id: threadId ?? undefined,
+      ...(extra ?? {}),
+    } as any),
+  );
+}
+
+async function editTelegramMessage(
+  bot: Bot,
+  chatId: number,
+  threadId: number | null,
+  messageId: number,
+  text: string,
+  extra?: Record<string, unknown>,
+): Promise<void> {
+  await withTelegramRetry(() =>
+    bot.api.editMessageText(chatId, messageId, text, {
+      ...(threadId ? ({ message_thread_id: threadId } as any) : {}),
+      ...(extra ?? {}),
+    }),
+  );
+}
+
 async function upsertToolUiMessage(params: {
   bot: Bot;
   chatId: number;
@@ -218,29 +295,33 @@ async function upsertToolUiMessage(params: {
   const existingId = params.toolUiMessageById.get(key);
 
   if (!existingId) {
-    const msg = await withTelegramRetry(() =>
-      params.bot.api.sendMessage(params.chatId, text, {
-        message_thread_id: params.threadId ?? undefined,
-        parse_mode: 'HTML',
-      }),
+    const msg = await sendTelegramMessage(
+      params.bot,
+      params.chatId,
+      params.threadId,
+      text,
+      { parse_mode: 'HTML' },
     );
     params.toolUiMessageById.set(key, msg.message_id);
     return;
   }
 
   try {
-    await withTelegramRetry(() =>
-      params.bot.api.editMessageText(params.chatId, existingId, text, {
-        ...(params.threadId ? ({ message_thread_id: params.threadId } as any) : {}),
-        parse_mode: 'HTML',
-      }),
+    await editTelegramMessage(
+      params.bot,
+      params.chatId,
+      params.threadId,
+      existingId,
+      text,
+      { parse_mode: 'HTML' },
     );
   } catch {
-    const msg = await withTelegramRetry(() =>
-      params.bot.api.sendMessage(params.chatId, text, {
-        message_thread_id: params.threadId ?? undefined,
-        parse_mode: 'HTML',
-      }),
+    const msg = await sendTelegramMessage(
+      params.bot,
+      params.chatId,
+      params.threadId,
+      text,
+      { parse_mode: 'HTML' },
     );
     params.toolUiMessageById.set(key, msg.message_id);
   }

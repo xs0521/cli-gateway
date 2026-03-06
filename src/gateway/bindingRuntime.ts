@@ -296,6 +296,22 @@ export class BindingRuntime {
     });
   }
 
+  private triggerTypingStart(sink: OutboundSink): void {
+    const start = sink.startTypingIndicator;
+    if (!start) return;
+    Promise.resolve(start.call(sink)).catch((error) => {
+      log.debug('typing start error', error);
+    });
+  }
+
+  private triggerTypingStop(sink: OutboundSink | null): void {
+    const stop = sink?.stopTypingIndicator;
+    if (!stop) return;
+    Promise.resolve(stop.call(sink)).catch((error) => {
+      log.debug('typing stop error', error);
+    });
+  }
+
   private async flushSinkWriteQueue(): Promise<void> {
     await this.sinkWriteQueue;
   }
@@ -481,6 +497,8 @@ export class BindingRuntime {
       this.toolCallTitles = new Map<string, string>();
       this.toolCallTextBreaks = new Set<string>();
 
+      this.triggerTypingStart(params.sink);
+
       try {
         const run = {
           runId: params.runId,
@@ -520,6 +538,7 @@ export class BindingRuntime {
         return { stopReason: result.stopReason, lastSeq: this.currentRunLastSeq };
       } finally {
         await this.flushSinkWriteQueue();
+        this.triggerTypingStop(this.activeSink);
         this.activeSink = null;
         this.currentRunId = null;
         this.currentUiMode = 'verbose';

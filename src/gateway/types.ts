@@ -44,6 +44,11 @@ export type OutboundSink = {
   flush?: () => Promise<void>;
   getDeliveryState?: () => DeliveryState;
 
+  /** Optional: show "typing" in the chat while the agent is processing. */
+  startTypingIndicator?: () => void | Promise<void>;
+  /** Optional: stop the typing indicator. */
+  stopTypingIndicator?: () => void | Promise<void>;
+
   requestPermission?: (req: PermissionUiRequest) => Promise<void>;
   sendUi?: (event: UiEvent) => Promise<void>;
 };
