@@ -3,16 +3,17 @@ import { InlineKeyboard, type Bot } from 'grammy';
 import type { OutboundSink } from '../gateway/router.js';
 import type { UiEvent } from '../gateway/types.js';
 import { createBufferedSink } from './bufferedSink.js';
-import { markdownToTelegramHtml } from '../telegram/format.js';
+import {
+  markdownToTelegramChunks,
+  type TelegramFormattedChunk,
+} from '../telegram/format.js';
 
 type ToolUiEvent = Extract<UiEvent, { kind: 'tool' }>;
 
 const TELEGRAM_TYPING_INTERVAL_MS = 4000;
 const TELEGRAM_BREAK_TEXT_STREAM_MIN_INTERVAL_MS = 1200;
 const TELEGRAM_MAX_MESSAGE_CHARS = 4096;
-// Keep markdown buffers smaller than the hard limit so HTML expansion doesn't
-// routinely exceed Telegram's limit.
-const TELEGRAM_AGENT_MARKDOWN_BUFFER_LIMIT = 2600;
+const TELEGRAM_HTML_LIMIT = 3900;
 
 function createTypingIndicator(
   bot: Bot,
@@ -62,22 +63,16 @@ export function createTelegramSink(
   let lastBreakTextStreamAt = 0;
 
   if (!isPrivateChat) {
-    const agentBuffered = createBufferedSink({
-      maxLen: TELEGRAM_AGENT_MARKDOWN_BUFFER_LIMIT,
+    const agentBuffered = createTelegramMarkdownBufferedSink({
       flushIntervalMs: 700,
-      send: async (text) => {
-        const msg = await sendTelegramAgentMarkdown(bot, chatId, threadId, text);
-        return { id: String(msg.message_id) };
-      },
-      edit: async (id, text) => {
-        await editTelegramAgentMarkdown(
-          bot,
-          chatId,
-          threadId,
-          Number(id),
-          text,
-        );
-      },
+      send: async (html) =>
+        sendTelegramMessage(bot, chatId, threadId, html, {
+          parse_mode: 'HTML',
+        }),
+      edit: async (messageId, html) =>
+        editTelegramMessage(bot, chatId, threadId, messageId, html, {
+          parse_mode: 'HTML',
+        }),
     });
 
     const plainBuffered = createBufferedSink({
@@ -167,16 +162,16 @@ export function createTelegramSink(
   }
 
   // Private chat path: stream assistant text by editing one message.
-  const agentBuffered = createBufferedSink({
-    maxLen: TELEGRAM_AGENT_MARKDOWN_BUFFER_LIMIT,
+  const agentBuffered = createTelegramMarkdownBufferedSink({
     flushIntervalMs: opts?.flushIntervalMs ?? 650,
-    send: async (text) => {
-      const msg = await sendTelegramAgentMarkdown(bot, chatId, threadId, text);
-      return { id: String(msg.message_id) };
-    },
-    edit: async (id, text) => {
-      await editTelegramAgentMarkdown(bot, chatId, threadId, Number(id), text);
-    },
+    send: async (html) =>
+      sendTelegramMessage(bot, chatId, threadId, html, {
+        parse_mode: 'HTML',
+      }),
+    edit: async (messageId, html) =>
+      editTelegramMessage(bot, chatId, threadId, messageId, html, {
+        parse_mode: 'HTML',
+      }),
   });
 
   const typing = createTypingIndicator(bot, chatId, threadId);
@@ -291,44 +286,6 @@ async function sendTelegramMessage(
   );
 }
 
-function renderTelegramAgentHtml(markdown: string): string {
-  const html = markdownToTelegramHtml(markdown);
-  if (html.length <= TELEGRAM_MAX_MESSAGE_CHARS) {
-    return html;
-  }
-
-  // Safety-net: if HTML expansion still exceeds Telegram limits, fall back to
-  // escaped code block. (The upstream buffer should generally prevent this.)
-  const maxBody = TELEGRAM_MAX_MESSAGE_CHARS - '<pre><code></code></pre>'.length;
-  const body = escapeHtml(truncate(markdown, Math.max(1, maxBody)));
-  return `<pre><code>${body}</code></pre>`;
-}
-
-async function sendTelegramAgentMarkdown(
-  bot: Bot,
-  chatId: number,
-  threadId: number | null,
-  markdown: string,
-): Promise<{ message_id: number }> {
-  const html = renderTelegramAgentHtml(markdown);
-  return sendTelegramMessage(bot, chatId, threadId, html, {
-    parse_mode: 'HTML',
-  });
-}
-
-async function editTelegramAgentMarkdown(
-  bot: Bot,
-  chatId: number,
-  threadId: number | null,
-  messageId: number,
-  markdown: string,
-): Promise<void> {
-  const html = renderTelegramAgentHtml(markdown);
-  await editTelegramMessage(bot, chatId, threadId, messageId, html, {
-    parse_mode: 'HTML',
-  });
-}
-
 async function editTelegramMessage(
   bot: Bot,
   chatId: number,
@@ -343,6 +300,113 @@ async function editTelegramMessage(
       ...(extra ?? {}),
     }),
   );
+}
+
+type TelegramMarkdownBufferedSink = {
+  sendText: (delta: string) => Promise<void>;
+  breakMessage: () => Promise<void>;
+  flush: () => Promise<void>;
+  getState: () => { text: string; messageId: string | null };
+};
+
+function createTelegramMarkdownBufferedSink(params: {
+  flushIntervalMs: number;
+  send: (html: string) => Promise<{ message_id: number }>;
+  edit: (messageId: number, html: string) => Promise<void>;
+}): TelegramMarkdownBufferedSink {
+  let markdownText = '';
+  let messageIds: number[] = [];
+  let lastRendered: TelegramFormattedChunk[] = [];
+
+  let flushTimer: NodeJS.Timeout | null = null;
+  let flushInFlight: Promise<void> | null = null;
+
+  function clearScheduledFlush(): void {
+    if (!flushTimer) return;
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+
+  function scheduleFlush(): void {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      void doFlush().catch(() => {
+        // best-effort background flush; errors surface on explicit flush()
+      });
+    }, params.flushIntervalMs);
+  }
+
+  async function runFlush(): Promise<void> {
+    if (!markdownText) return;
+
+    const chunks = markdownToTelegramChunks(markdownText, TELEGRAM_HTML_LIMIT);
+    lastRendered = chunks;
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      const html = chunks[i]!.html;
+      if (html.length > TELEGRAM_MAX_MESSAGE_CHARS) {
+        throw new Error('Rendered Telegram HTML exceeds message limit.');
+      }
+
+      const existingId = messageIds[i];
+      if (!existingId) {
+        const msg = await params.send(html);
+        messageIds[i] = msg.message_id;
+        continue;
+      }
+
+      try {
+        await params.edit(existingId, html);
+      } catch (error) {
+        if (isNoopEditError(error)) {
+          continue;
+        }
+        const msg = await params.send(html);
+        messageIds[i] = msg.message_id;
+      }
+    }
+  }
+
+  async function doFlush(): Promise<void> {
+    if (flushInFlight) {
+      await flushInFlight;
+      return;
+    }
+
+    flushInFlight = runFlush().finally(() => {
+      flushInFlight = null;
+    });
+    await flushInFlight;
+  }
+
+  return {
+    sendText: async (delta: string) => {
+      if (!delta) return;
+      markdownText += delta;
+      scheduleFlush();
+    },
+    breakMessage: async () => {
+      clearScheduledFlush();
+      await doFlush();
+      markdownText = '';
+      messageIds = [];
+      lastRendered = [];
+    },
+    flush: async () => {
+      clearScheduledFlush();
+      await doFlush();
+    },
+    getState: () => {
+      const lastIdx =
+        lastRendered.length > 0 ? lastRendered.length - 1 : messageIds.length - 1;
+      const messageId =
+        lastIdx >= 0 && messageIds[lastIdx] ? String(messageIds[lastIdx]) : null;
+      const text =
+        lastRendered.length > 0 ? lastRendered[lastRendered.length - 1]!.text : markdownText;
+      return { text, messageId };
+    },
+  };
 }
 
 async function upsertToolUiMessage(params: {
@@ -410,4 +474,20 @@ function escapeHtml(text: string): string {
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;');
+}
+
+function isNoopEditError(error: unknown): boolean {
+  const message =
+    typeof error === 'string'
+      ? error
+      : error && typeof error === 'object' && 'message' in error
+        ? String((error as { message?: unknown }).message ?? '')
+        : '';
+  const lowered = message.toLowerCase();
+
+  return (
+    lowered.includes('message is not modified') ||
+    lowered.includes('message not modified') ||
+    lowered.includes('content must be different')
+  );
 }
