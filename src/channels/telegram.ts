@@ -401,15 +401,6 @@ function dispatchTelegramInbound(params: {
         userId,
       );
 
-  void updateTelegramMessageReactions(
-    config.telegramToken,
-    chatId,
-    messageIds,
-    '🤔',
-  ).catch(() => {
-    // ignore
-  });
-
   // IMPORTANT: do not await; grammY processes updates sequentially.
   const p = router.handleUserMessage(
     key,
@@ -420,13 +411,6 @@ function dispatchTelegramInbound(params: {
 
   void p
     .then(async () => {
-      await updateTelegramMessageReactions(
-        config.telegramToken,
-        chatId,
-        messageIds,
-        '🕊',
-      );
-
       // Commands may change after this run (available_commands_update).
       void syncTelegramCommandsForChat({
         bot,
